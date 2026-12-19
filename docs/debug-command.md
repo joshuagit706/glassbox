@@ -329,6 +329,63 @@ glassbox debug --json-file ./tx.json
 
 Both files are validated for existence before any processing begins. The JSON format must contain an `envelope_xdr` field. Optionally include `result_meta_xdr` and `network`.
 
+#### Worked example: local XDR replay
+
+**Assumptions:** a built `glassbox` binary on your `PATH` (or invoked as `./glassbox`), a local file containing a base64-encoded `TransactionEnvelope`, and **no network access or credentials** — `--xdr-file` makes zero RPC calls.
+
+Create `./tx.xdr` containing the base64 XDR of a `TransactionEnvelope` (a single line, no whitespace):
+
+```text
+AAAAAgAAAABq5c1k1c1k1c1k1c1k1c1k1c1k1c1k1c1k1c1k1c1kAAAAAZAAAAAAAAAAEAAAAAAAAAAAAAAABAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA==
+```
+
+Then replay it offline:
+
+```sh
+glassbox debug --xdr-file ./tx.xdr
+```
+
+Expected output (abbreviated; the trace is rendered to stdout):
+
+```
+Transaction: (from local envelope)
+Network:     (from envelope / default)
+Operations:  1
+
+Trace:
+  [1] <contract-id> <function-name>
+      Return value: <decoded value>
+      Budget: <cpu instructions> instructions, <memory bytes> bytes
+
+Simulation complete.
+```
+
+If the file is missing, the command fails before any processing with a file-not-found error naming the path.
+
+#### Worked example: JSON envelope replay
+
+**Assumptions:** same as above — a built `glassbox` binary and no network access or credentials. Use `--json-file` when you have a structured export rather than a raw XDR blob.
+
+Create `./tx.json`:
+
+```json
+{
+  "envelope_xdr": "AAAAAgAAAABq5c1k1c1k1c1k1c1k1c1k1c1k1c1k1c1k1c1k1c1kAAAAAZAAAAAAAAAAEAAAAAAAAAAAAAAABAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA==",
+  "result_meta_xdr": "",
+  "network": "testnet"
+}
+```
+
+Only `envelope_xdr` is required; `result_meta_xdr` and `network` are optional. Then replay it offline:
+
+```sh
+glassbox debug --json-file ./tx.json
+```
+
+Expected output matches the XDR replay above (the trace is rendered to stdout), with the network taken from the `network` field when present.
+
+> **JSON envelope vs. raw XDR:** `--xdr-file` reads a bare base64 `TransactionEnvelope`; `--json-file` reads a JSON object whose `envelope_xdr` field holds that same base64 string, optionally alongside `result_meta_xdr` and `network`. The two flags are mutually exclusive — supplying both fails with `only one of --xdr-file or --json-file may be specified`.
+
 ### Offline snapshot replay
 
 ```sh
@@ -336,6 +393,51 @@ glassbox debug --load-snapshots ./tx-registry.json
 ```
 
 Replays a previously saved snapshot registry without any network connectivity. See [snapshot-deduplication.md](./snapshot-deduplication.md).
+
+#### Worked example: save and load snapshots end to end
+
+**Assumptions:** a built `glassbox` binary, network access to the selected RPC endpoint for the **save** step (plus `--rpc-token` / `GLASSBOX_RPC_TOKEN` if your endpoint requires authentication), and **no network access** for the **load** step. Use a local, git-ignored directory such as `./snapshots/` — snapshot files contain ledger state and should not be committed.
+
+1. Save a snapshot registry while debugging a transaction on testnet:
+
+```sh
+mkdir -p ./snapshots
+glassbox debug --save-snapshots ./snapshots/my-tx.json --network testnet 5c0a1234567890abcdef1234567890abcdef1234567890abcdef1234567890ab
+```
+
+Expected output (abbreviated):
+
+```
+Transaction: 5c0a1234567890abcdef1234567890abcdef1234567890abcdef1234567890ab
+Network:     testnet
+
+Trace:
+  [1] <contract-id> <function-name>
+      ...
+
+Snapshot registry saved to ./snapshots/my-tx.json
+```
+
+2. Replay the saved state offline:
+
+```sh
+glassbox debug --load-snapshots ./snapshots/my-tx.json
+```
+
+Expected output (abbreviated):
+
+```
+Transaction: (from snapshot registry)
+Network:     testnet
+
+Trace:
+  [1] <contract-id> <function-name>
+      ...
+
+Simulation complete.
+```
+
+> **Safety:** keep snapshot registries in a local, git-ignored path. They may contain ledger entries and transaction data — never commit them, and never embed RPC tokens or private keys in the file or the command line.
 
 ---
 
@@ -472,7 +574,7 @@ When `--show-metrics` is set, a performance summary is printed after the simulat
 |---|---|---|
 | `--snapshot` | _(none)_ | Load pre-captured ledger state from a JSON snapshot instead of fetching from the network. |
 | `--live` / `--latest-ledger` | `false` | Replay against the current validated ledger state (live data). |
-| `--protocol-version` | _(auto)_ | Override the Soroban protocol version for simulation. |
+| `--protocol-version` | _(auto)_ | Override the Soroban protocol version for simulation. Supported range: `20`–`23`. |
 | `--mock-time` | `0` | Override the ledger timestamp (Unix seconds). |
 | `--mock-base-fee` | `0` | Override the base fee (stroops) for fee sufficiency checks. |
 | `--mock-gas-price` | `0` | Override the gas price multiplier. |
@@ -480,7 +582,69 @@ When `--show-metrics` is set, a performance summary is printed after the simulat
 | `--mock-ledger-manifest` | _(none)_ | Path to a JSON manifest containing `ledger_entries` for bulk override. |
 | `--op` / `--operation` | `-1` (all) | Select a specific zero-based operation index. Use `0` for first, `1` for second, etc. Values below `-1` are rejected. |
 
+### Protocol version compatibility (`--protocol-version`)
+
+`--protocol-version` pins the Soroban protocol version used by the local
+simulator instead of letting it negotiate one from the network. The flag is
+validated by `validateProtocolVersion` in `internal/cmd/debug_dry_run.go`,
+which accepts only the range **20–23** (inclusive). Any other value is rejected
+during preflight, before any network call or simulation.
+
+**Assumptions for the examples below:** a Unix-like shell, network access to
+the selected `--network` RPC endpoint, and a valid 64-character lowercase hex
+transaction hash (shown abbreviated as `5c0a…90ab` for readability — substitute
+a real hash).
+
+```sh
+# Pin the simulator to protocol version 22 on testnet
+glassbox debug --network testnet --protocol-version 22 5c0a1234567890abcdef1234567890abcdef1234567890abcdef1234567890ab
+```
+
+An unsupported version fails immediately with an error naming the value and the
+supported range:
+
+```sh
+glassbox debug --network testnet --protocol-version 24 5c0a1234567890abcdef1234567890abcdef1234567890abcdef1234567890ab
+```
+
+```
+Error: protocol version 24 is outside the supported range (20-23)
+```
+
+> **Note:** `--protocol-version` is not checked under `--dry-run` (see
+> [Validation & Dry-Run](#validation--dry-run)); the range check above runs in
+> the shared preflight, so an out-of-range value is still rejected before the
+> dry-run plan is rendered.
+
+### Selecting a single operation (`--op` / `--operation`)
+
+Transactions can contain multiple operations. By default `debug` simulates and
+traces **all** operations (`--op -1`). Pass `--op <n>` (or the legacy alias
+`--operation <n>`) to isolate one operation.
+
+- Indices are **zero-based**: `0` is the first operation, `1` the second, and so on.
+- `-1` (the default) means "all operations".
+- Values below `-1` are rejected during preflight; the error message suggests
+  `0` for the first operation.
+
+**Assumptions:** same as above — network access to the selected `--network` and
+a valid 64-character lowercase hex transaction hash.
+
+```sh
+# Trace only the second operation (index 1) of the transaction
+glassbox debug --network testnet --op 1 5c0a1234567890abcdef1234567890abcdef1234567890abcdef1234567890ab
+```
+
+The trace output then contains only the selected operation's steps, and the
+operation header reports the zero-based index:
+
+```
+Operation 1 (index 1): invokeContractFunction
+  ...
+```
+
 ---
+=======
 
 ## Source Mapping Flags
 
@@ -620,6 +784,9 @@ glassbox debug --wasm ./build/contract.wasm --args "my-arg"
 
 # Debug from a saved XDR file
 glassbox debug --xdr-file ./envelope.xdr
+
+# Debug from a structured JSON envelope export
+glassbox debug --json-file ./tx.json
 
 # Output machine-readable JSON
 glassbox debug --json 5c0a1234...ef7890ab
